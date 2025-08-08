@@ -1,0 +1,124 @@
+-- ================================
+-- 1. CREATE TABLES WITH CONSTRAINTS
+-- ================================
+
+CREATE TABLE Students (
+    student_id NUMBER PRIMARY KEY,
+    name VARCHAR2(50) NOT NULL,
+    email VARCHAR2(100) NOT NULL UNIQUE
+);
+
+CREATE TABLE Courses (
+    course_id  VARCHAR2(7) PRIMARY KEY,
+    course_name VARCHAR2(100) NOT NULL,
+    capacity NUMBER NOT NULL CHECK (capacity > 0),
+    credits NUMBER NOT NULL CHECK (credits BETWEEN 1 AND 6)
+);
+
+CREATE TABLE Enrollments (
+    enrollment_id NUMBER PRIMARY KEY,
+    student_id NUMBER,
+    course_id VARCHAR2(7),
+    enrollment_date DATE DEFAULT SYSDATE,
+    CONSTRAINT fk_student FOREIGN KEY (student_id) REFERENCES Students(student_id),
+    CONSTRAINT fk_course FOREIGN KEY (course_id) REFERENCES Courses(course_id),
+    CONSTRAINT uq_student_course UNIQUE (student_id, course_id)
+);
+
+CREATE TABLE Grades (
+    grade_id NUMBER PRIMARY KEY,
+    enrollment_id NUMBER,
+    grade NUMBER CHECK (grade BETWEEN 0 AND 100),
+    grade_date DATE DEFAULT SYSDATE,
+    CONSTRAINT fk_enrollment FOREIGN KEY (enrollment_id) REFERENCES Enrollments(enrollment_id)
+);
+
+CREATE TABLE Audit_Log (
+    log_id NUMBER PRIMARY KEY,
+    action VARCHAR2(50),
+    error_message VARCHAR2(200),
+    log_date DATE DEFAULT SYSDATE,
+    user_id VARCHAR2(50)
+);
+
+-- ================================
+-- 2. CREATE SEQUENCES FOR AUTO INCREMENT
+-- ================================
+
+CREATE SEQUENCE seq_student_id START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_enrollment_id START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_grade_id START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE Audit_Log_seq START WITH 1 INCREMENT BY 1;
+
+-- ================================
+-- 3. TRIGGERS FOR DATA VALIDATION & LOGGING
+-- ================================
+
+-- A. Trigger to prevent over-enrollment
+CREATE OR REPLACE TRIGGER trg_check_course_capacity
+BEFORE INSERT ON Enrollments
+FOR EACH ROW
+DECLARE
+    v_enrolled NUMBER;
+    v_capacity NUMBER;
+BEGIN
+    SELECT COUNT(*) INTO v_enrolled
+    FROM Enrollments
+    WHERE course_id = :NEW.course_id;
+
+    SELECT capacity INTO v_capacity
+    FROM Courses
+    WHERE course_id = :NEW.course_id;
+
+    IF v_enrolled >= v_capacity THEN
+        RAISE_APPLICATION_ERROR(-20001, 'Course is full. Cannot enroll more students.');
+    END IF;
+END;
+/
+
+-- B. Trigger to log changes in Enrollments
+CREATE OR REPLACE TRIGGER trg_log_enrollment_changes
+AFTER INSERT OR UPDATE OR DELETE ON Enrollments
+FOR EACH ROW
+BEGIN
+    INSERT INTO Audit_Log (log_id, action, error_message, log_date, user_id)
+    VALUES (
+        Audit_Log_seq.NEXTVAL,
+        CASE 
+            WHEN INSERTING THEN 'INSERT Enrollment'
+            WHEN UPDATING THEN 'UPDATE Enrollment'
+            WHEN DELETING THEN 'DELETE Enrollment'
+        END,
+        NULL,
+        SYSDATE,
+        USER
+    );
+END;
+/
+
+-- ================================
+-- 4. SAMPLE DATA FOR TESTING
+-- ================================
+
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_student_id.NEXTVAL, 'Chan Li Yang', 'cly@gmail.com');
+
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_student_id.NEXTVAL, 'Tan Zheng Wei', 'zwt@gmail.com');
+
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('CSC1001', 'Database Management System', 30, 4);
+
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('SEG2023', 'Object Oriented Programming', 20, 4);
+
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('CSC3037', 'Capstone Project 2', 300, 3);
+
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollment_id.NEXTVAL, 1, 'CSC1001', SYSDATE);
+
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_grade_id.NEXTVAL, 1, 85, SYSDATE);
+
+
