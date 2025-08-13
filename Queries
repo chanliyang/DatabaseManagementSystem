@@ -1,124 +1,298 @@
 -- ================================
 -- 1. CREATE TABLES WITH CONSTRAINTS
 -- ================================
-
+-- Students table 
 CREATE TABLE Students (
-    student_id NUMBER PRIMARY KEY,
-    name VARCHAR2(50) NOT NULL,
-    email VARCHAR2(100) NOT NULL UNIQUE
+student_id NUMBER PRIMARY KEY,
+name VARCHAR2(50) NOT NULL,
+email VARCHAR2(100) NOT NULL UNIQUE CHECK (email LIKE '%@%.%')
 );
-
+-- Courses table 
 CREATE TABLE Courses (
-    course_id  VARCHAR2(7) PRIMARY KEY,
-    course_name VARCHAR2(100) NOT NULL,
-    capacity NUMBER NOT NULL CHECK (capacity > 0),
-    credits NUMBER NOT NULL CHECK (credits BETWEEN 1 AND 6)
+course_id VARCHAR2(7) PRIMARY KEY CHECK (REGEXP_LIKE(course_id, '^[A-Z]{3}[0-9]{4}$')),
+course_name VARCHAR2(100) NOT NULL,
+capacity NUMBER NOT NULL CHECK (capacity > 0),
+credits NUMBER NOT NULL CHECK (credits BETWEEN 1 AND 6)
 );
-
+-- Enrollments table 
 CREATE TABLE Enrollments (
-    enrollment_id NUMBER PRIMARY KEY,
-    student_id NUMBER,
-    course_id VARCHAR2(7),
-    enrollment_date DATE DEFAULT SYSDATE,
-    CONSTRAINT fk_student FOREIGN KEY (student_id) REFERENCES Students(student_id),
-    CONSTRAINT fk_course FOREIGN KEY (course_id) REFERENCES Courses(course_id),
-    CONSTRAINT uq_student_course UNIQUE (student_id, course_id)
+enrollment_id NUMBER PRIMARY KEY,
+student_id NUMBER,
+course_id VARCHAR2(7),
+enrollment_date DATE DEFAULT SYSDATE NOT NULL,
+CONSTRAINT fk_student FOREIGN KEY (student_id) REFERENCES Students(student_id),
+CONSTRAINT fk_course FOREIGN KEY (course_id) REFERENCES Courses(course_id),
+CONSTRAINT uq_student_course UNIQUE (student_id, course_id)
 );
-
+-- Grades table 
 CREATE TABLE Grades (
-    grade_id NUMBER PRIMARY KEY,
-    enrollment_id NUMBER,
-    grade NUMBER CHECK (grade BETWEEN 0 AND 100),
-    grade_date DATE DEFAULT SYSDATE,
-    CONSTRAINT fk_enrollment FOREIGN KEY (enrollment_id) REFERENCES Enrollments(enrollment_id)
+grade_id NUMBER PRIMARY KEY,
+enrollment_id NUMBER UNIQUE,
+grade NUMBER CHECK (grade BETWEEN 0 AND 100),
+grade_date DATE DEFAULT SYSDATE,
+CONSTRAINT fk_enrollment FOREIGN KEY (enrollment_id) REFERENCES Enrollments(enrollment_id)
 );
-
+-- Audit_Log table
 CREATE TABLE Audit_Log (
-    log_id NUMBER PRIMARY KEY,
-    action VARCHAR2(50),
-    error_message VARCHAR2(200),
-    log_date DATE DEFAULT SYSDATE,
-    user_id VARCHAR2(50)
+log_id NUMBER PRIMARY KEY,
+action VARCHAR2(50),
+affected_table VARCHAR2(50),
+details VARCHAR2(400),
+error_message VARCHAR2(200),
+log_date DATE DEFAULT SYSDATE,
+user_id VARCHAR2(50)
 );
 
 -- ================================
 -- 2. CREATE SEQUENCES FOR AUTO INCREMENT
 -- ================================
-
-CREATE SEQUENCE seq_student_id START WITH 1 INCREMENT BY 1;
-CREATE SEQUENCE seq_enrollment_id START WITH 1 INCREMENT BY 1;
-CREATE SEQUENCE seq_grade_id START WITH 1 INCREMENT BY 1;
-CREATE SEQUENCE Audit_Log_seq START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_studentid START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_enrollmentid START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_gradeid START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE seq_auditlog START WITH 1 INCREMENT BY 1;  
 
 -- ================================
--- 3. TRIGGERS FOR DATA VALIDATION & LOGGING
+-- 3. TRIGGERS FOR AUTO-INCREMENT IDs
 -- ================================
+-- Auto-increment for Students
+CREATE TRIGGER trg_students_bi
+BEFORE INSERT ON Students
+FOR EACH ROW
+BEGIN
+IF :NEW.student_id IS NULL THEN
+:NEW.student_id := seq_studentid.NEXTVAL;
+END IF;
+END;
+/
+-- Auto-increment for Enrollments
+CREATE TRIGGER trg_enrollments_bi
+BEFORE INSERT ON Enrollments
+FOR EACH ROW
+BEGIN
+IF :NEW.enrollment_id IS NULL THEN
+:NEW.enrollment_id := seq_enrollmentid.NEXTVAL;
+END IF;
+END;
+/
+-- Auto-increment for Grades
+CREATE TRIGGER trg_grades_bi
+BEFORE INSERT ON Grades
+FOR EACH ROW
+BEGIN
+IF :NEW.grade_id IS NULL THEN
+:NEW.grade_id := seq_gradeid.NEXTVAL;
+END IF;
+END;
+/
 
+-- ================================
+-- 4. TRIGGERS FOR DATA VALIDATION & INTEGRITY
+-- ================================
 -- A. Trigger to prevent over-enrollment
-CREATE OR REPLACE TRIGGER trg_check_course_capacity
+CREATE TRIGGER trg_check_course_capacity
 BEFORE INSERT ON Enrollments
 FOR EACH ROW
 DECLARE
-    v_enrolled NUMBER;
-    v_capacity NUMBER;
+v_enrolled NUMBER;
+v_capacity NUMBER;
 BEGIN
-    SELECT COUNT(*) INTO v_enrolled
-    FROM Enrollments
-    WHERE course_id = :NEW.course_id;
-
-    SELECT capacity INTO v_capacity
-    FROM Courses
-    WHERE course_id = :NEW.course_id;
-
-    IF v_enrolled >= v_capacity THEN
-        RAISE_APPLICATION_ERROR(-20001, 'Course is full. Cannot enroll more students.');
-    END IF;
+SELECT COUNT(*) INTO v_enrolled
+FROM Enrollments
+WHERE course_id = :NEW.course_id;
+SELECT capacity INTO v_capacity
+FROM Courses
+WHERE course_id = :NEW.course_id;
+IF v_enrolled >= v_capacity THEN
+-- Log the failed attempt
+INSERT INTO Audit_Log (log_id, action, affected_table, details, error_message, log_date, user_id)
+VALUES (
+seq_auditlog.NEXTVAL,
+'FAILED ENROLLMENT',
+'Enrollments',
+'Student ID: ' || :NEW.student_id || ', Course ID: ' || :NEW.course_id,
+'Course is full. Cannot enroll more students.',
+SYSDATE,
+USER
+);
+RAISE_APPLICATION_ERROR(-20001, 'Course is full. Cannot enroll more students.');
+END IF;
 END;
 /
 
--- B. Trigger to log changes in Enrollments
-CREATE OR REPLACE TRIGGER trg_log_enrollment_changes
-AFTER INSERT OR UPDATE OR DELETE ON Enrollments
+-- B. Trigger to prevent reducing course capacity below current enrollment
+CREATE TRIGGER trg_course_capacity_update
+BEFORE UPDATE OF capacity ON Courses
+FOR EACH ROW
+DECLARE
+v_enrolled NUMBER;
+BEGIN
+IF :NEW.capacity < :OLD.capacity THEN
+SELECT COUNT(*) INTO v_enrolled
+FROM Enrollments
+WHERE course_id = :OLD.course_id;
+IF v_enrolled > :NEW.capacity THEN
+-- Log the failed attempt
+INSERT INTO Audit_Log (log_id, action, affected_table, details, error_message, log_date, user_id)
+VALUES (
+seq_auditlog.NEXTVAL,
+'FAILED CAPACITY UPDATE',
+'Courses',
+'Course ID: ' || :OLD.course_id || ', New Capacity: ' || :NEW.capacity || ', Enrolled: ' || v_enrolled,
+'Cannot reduce capacity below current enrollment.',
+SYSDATE,
+USER
+);
+RAISE_APPLICATION_ERROR(-20002, 'Cannot reduce capacity below current enrollment.');
+END IF;
+END IF;
+END;
+/
+
+-- C. Trigger to validate dates in Enrollments
+CREATE TRIGGER trg_validate_enrollment_date
+BEFORE INSERT OR UPDATE ON Enrollments
 FOR EACH ROW
 BEGIN
-    INSERT INTO Audit_Log (log_id, action, error_message, log_date, user_id)
-    VALUES (
-        Audit_Log_seq.NEXTVAL,
-        CASE 
-            WHEN INSERTING THEN 'INSERT Enrollment'
-            WHEN UPDATING THEN 'UPDATE Enrollment'
-            WHEN DELETING THEN 'DELETE Enrollment'
-        END,
-        NULL,
-        SYSDATE,
-        USER
-    );
+IF :NEW.enrollment_date > SYSDATE THEN
+RAISE_APPLICATION_ERROR(-20003, 'Enrollment date cannot be in the future.');
+END IF;
+END;
+/
+
+-- D. Trigger to validate dates in Grades
+CREATE TRIGGER trg_validate_grade_date
+BEFORE INSERT OR UPDATE ON Grades
+FOR EACH ROW
+DECLARE
+v_enrollment_date DATE;
+BEGIN
+-- Prevent future grade date
+IF :NEW.grade_date > SYSDATE THEN
+RAISE_APPLICATION_ERROR(-20004, 'Grade date cannot be in the future.');
+END IF;
+-- Ensure grade date is after or on enrollment date
+SELECT enrollment_date INTO v_enrollment_date
+FROM Enrollments
+WHERE enrollment_id = :NEW.enrollment_id;
+IF :NEW.grade_date < v_enrollment_date THEN
+RAISE_APPLICATION_ERROR(-20005, 'Grade date must be on or after enrollment date.');
+END IF;
 END;
 /
 
 -- ================================
--- 4. SAMPLE DATA FOR TESTING
+-- 5. SAMPLE DATA FOR TESTING
 -- ================================
+--1. Students Table 
+--Correct Data 
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, 'Chan Li Yang', 'cly@gmail.com');
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, 'Tan Zheng Wei', 'zwt@gmail.com');
 
 INSERT INTO Students (student_id, name, email)
-VALUES (seq_student_id.NEXTVAL, 'Chan Li Yang', 'cly@gmail.com');
-
+VALUES (seq_studentid.NEXTVAL, 'Siti Norzila', 'sitin@gmail.com');
 INSERT INTO Students (student_id, name, email)
-VALUES (seq_student_id.NEXTVAL, 'Tan Zheng Wei', 'zwt@gmail.com');
+VALUES (seq_studentid.NEXTVAL, 'Muthu', 'muthu@yahoo.com');
 
+-- Wrong Data 
+-- Duplicate student_id
+INSERT INTO Students (student_id, name, email)
+VALUES (1, 'Lau Ah Kao', 'Ahkao@gmail.com'); 
+--Duplicate email
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, 'Chong Lee Yun', 'cly@gmail.com');
+--Invalid email format
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, 'Alice Yip', 'alice.com');
+ --NULL name / email
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, NULL, 'alice@gmail.com');
+INSERT INTO Students (student_id, name, email)
+VALUES (seq_studentid.NEXTVAL, 'Alice Yip', NULL);
+
+
+--2. Insert courses
+--Correct Data 
 INSERT INTO Courses (course_id, course_name, capacity, credits)
 VALUES ('CSC1001', 'Database Management System', 30, 4);
-
 INSERT INTO Courses (course_id, course_name, capacity, credits)
 VALUES ('SEG2023', 'Object Oriented Programming', 20, 4);
-
 INSERT INTO Courses (course_id, course_name, capacity, credits)
 VALUES ('CSC3037', 'Capstone Project 2', 300, 3);
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('SEG7802', 'Software Engineering', 150, 4);
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('CSC1088', 'Human Computer Interaction', 400, 4);
 
+-- Wrong Data 
+--Invalid course_id format
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('XYZ12', 'Invalid Course', 50, 3);
+--Duplicate course_id
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('CSC1088', 'Duplicated Course', 200, 4);
+--Invalid capacity
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('MAT1001', 'Mathematics', 0, 3);
+--Invalid credits
+INSERT INTO Courses (course_id, course_name, capacity, credits)
+VALUES ('PHY1001', 'Physics', 50, 7);
+--Reducing capacity below enrollment count
+UPDATE Courses
+SET capacity = 1
+WHERE course_id = 'CSC1001';
+
+--3. Insert enrollments 
+--Correct Data
 INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
-VALUES (seq_enrollment_id.NEXTVAL, 1, 'CSC1001', SYSDATE);
+VALUES (seq_enrollmentid.NEXTVAL, 2, 'CSC1001', TO_DATE('2025-08-10', 'YYYY-MM-DD'));
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 1, 'CSC1001', TO_DATE('2025-08-12', 'YYYY-MM-DD'));
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 3, 'CSC1088', TO_DATE('2025-08-11', 'YYYY-MM-DD'));
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 4, 'CSC3037', TO_DATE('2025-08-11', 'YYYY-MM-DD'));
+INSERT INTO Enrollments (enrollment_id, student_id, course_id)
+VALUES (seq_enrollmentid.NEXTVAL, 1, 'CSC3037');
 
+-- Wrong Data 
+--Duplicate enrollment_id
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (1, 2, 'SEG2023', TO_DATE('2025-08-10', 'YYYY-MM-DD'));
+--Non-existent student_id
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 999, 'CSC1001', TO_DATE('2025-08-10', 'YYYY-MM-DD'));
+--Non-existent course_id
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 1, 'XYZ1234', TO_DATE('2025-08-10', 'YYYY-MM-DD'));
+--Duplicate student-course enrollment
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 2, 'CSC1001', TO_DATE('2025-08-10', 'YYYY-MM-DD'));
+--Future enrollment date
+INSERT INTO Enrollments (enrollment_id, student_id, course_id, enrollment_date)
+VALUES (seq_enrollmentid.NEXTVAL, 3, 'SEG7802', TO_DATE('2025-08-14', 'YYYY-MM-DD'));
+
+--4. Insert Grades
 INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
-VALUES (seq_grade_id.NEXTVAL, 1, 85, SYSDATE);
+VALUES (seq_gradeid.NEXTVAL, 1, 80, TO_DATE('2025-08-11', 'YYYY-MM-DD'));
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_gradeid.NEXTVAL, 2, 58, TO_DATE('2025-08-13', 'YYYY-MM-DD'));
 
+-- Wrong Data 
+--Duplicate grade_id
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (2, 3, 85, TO_DATE('2025-08-12', 'YYYY-MM-DD'));
+--Non-existent enrollment_id
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_gradeid.NEXTVAL, 999, 90, TO_DATE('2025-08-12', 'YYYY-MM-DD'));
+--Duplicate enrollment_id
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_gradeid.NEXTVAL, 1, 95, TO_DATE('2025-08-12', 'YYYY-MM-DD'));
+--Invalid grade value
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_gradeid.NEXTVAL, 3, 101, TO_DATE('2025-08-12', 'YYYY-MM-DD'));
+--Grade date before enrollment date
+INSERT INTO Grades (grade_id, enrollment_id, grade, grade_date)
+VALUES (seq_gradeid.NEXTVAL, 3, 80, TO_DATE('2025-08-10', 'YYYY-MM-DD'));
 
